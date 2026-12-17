@@ -1,4 +1,5 @@
 import numpy as np
+from numba import njit
 
 
 def tov_rhs(r, state, eos, newtonian=False):
@@ -105,3 +106,101 @@ def integrate_star(
         "P": np.array(pressures),
         "m": np.array(masses),
     }
+
+@njit
+def _rhs_poly(r, P, m, K, gamma, newtonian):
+    if P <= 0.0:
+        return 0.0, 0.0
+
+    rho = (P / K) ** (1.0 / gamma)
+    if newtonian:
+        return -(rho * m) / (r ** 2), 4.0 * np.pi * (r ** 2) * rho
+
+    eps = rho + P / (gamma - 1.0)
+    denom = r * (r - 2.0 * m)
+    if denom <= 0.0:
+        return np.nan, np.nan
+
+    dP_dr = -((eps + P) * (m + 4.0 * np.pi * (r ** 3) * P)) / denom
+    dm_dr = 4.0 * np.pi * (r ** 2) * eps
+    return dP_dr, dm_dr
+
+
+@njit
+def _rk4_poly(r, P, m, h, K, gamma, newtonian):
+    k1_P, k1_m = _rhs_poly(r, P, m, K, gamma, newtonian)
+    k2_P, k2_m = _rhs_poly(r + 0.5 * h, P + 0.5 * h * k1_P, m + 0.5 * h * k1_m, K, gamma, newtonian)
+    k3_P, k3_m = _rhs_poly(r + 0.5 * h, P + 0.5 * h * k2_P, m + 0.5 * h * k2_m, K, gamma, newtonian)
+    k4_P, k4_m = _rhs_poly(r + h, P + h * k3_P, m + h * k3_m, K, gamma, newtonian)
+    P_new = P + (h / 6.0) * (k1_P + 2.0 * k2_P + 2.0 * k3_P + k4_P)
+    m_new = m + (h / 6.0) * (k1_m + 2.0 * k2_m + 2.0 * k3_m + k4_m)
+    return P_new, m_new
+
+
+@njit
+def integrate_star_poly_jit(
+    P_c,
+    K,
+    gamma,
+    newtonian=False,
+    r0=1e-4,
+    h_init=1e-3,
+    rtol=1e-8,
+    atol=1e-12,
+    P_surface_ratio=1e-10,
+    max_steps=200_000,
+):
+    P_floor = P_c * P_surface_ratio
+    r = r0
+    h = h_init
+
+    rho_c = (P_c / K) ** (1.0 / gamma)
+    if newtonian:
+        m = (4.0 / 3.0) * np.pi * (r0 ** 3) * rho_c
+        P = P_c - (2.0 / 3.0) * np.pi * (rho_c ** 2) * (r0 ** 2)
+    else:
+        eps_c = rho_c + P_c / (gamma - 1.0)
+        m = (4.0 / 3.0) * np.pi * (r0 ** 3) * eps_c
+        P = P_c - (2.0 / 3.0) * np.pi * (eps_c + P_c) * (eps_c + 3.0 * P_c) * (r0 ** 2)
+
+    for _ in range(max_steps):
+        if P <= P_floor:
+            break
+
+        P_full, m_full = _rk4_poly(r, P, m, h, K, gamma, newtonian)
+        P_half, m_half = _rk4_poly(r, P, m, 0.5 * h, K, gamma, newtonian)
+        P_double, m_double = _rk4_poly(r + 0.5 * h, P_half, m_half, 0.5 * h, K, gamma, newtonian)
+
+        dP = (P_double - P_full) / 15.0
+        dm = (m_double - m_full) / 15.0
+        P_next = P_double + dP
+        m_next = m_double + dm
+
+        if not (P_full > 0.0 and P_double > 0.0 and P_next > 0.0):
+            h *= 0.5
+            if h < 1e-12:
+                break
+            continue
+
+        err_P = abs(dP) / (atol + rtol * max(abs(P), abs(P_double)))
+        err_m = abs(dm) / (atol + rtol * max(abs(m), abs(m_double)))
+        err_norm = max(err_P, err_m)
+
+        if err_norm <= 1.0:
+            P, m = P_next, m_next
+            r += h
+            h *= 5.0 if err_norm == 0.0 else min(5.0, 0.9 * (err_norm ** -0.2))
+        else:
+            h *= max(0.1, 0.9 * (err_norm ** -0.25))
+
+    return r, m
+
+
+@njit
+def sweep_polytrope_jit(P_c_array, K, gamma, newtonian=False):
+    n = len(P_c_array)
+    R_arr = np.empty(n)
+    M_arr = np.empty(n)
+    for i in range(n):
+        R_arr[i], M_arr[i] = integrate_star_poly_jit(P_c_array[i], K, gamma, newtonian)
+    return R_arr, M_arr

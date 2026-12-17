@@ -1,26 +1,74 @@
+from pathlib import Path
 import numpy as np
-from src.eos import PolytropeEOS
-from src.tov import solve_tov
+import matplotlib.pyplot as plt
 
-M_SUN_KM = 1.476625 
+from src.tov import sweep_polytrope_jit
+from src.units import km_to_msun, geom_to_cgs_density
 
-eos = PolytropeEOS(K=100.0, gamma=2.0)
-rho_c_values = np.logspace(-4, -2.2, 20)
+K = 100.0
+gamma = 2.0
 
-masses = []
-radii = []
+rho_c = np.logspace(-4, -2.0, 200)
+P_c = K * (rho_c ** gamma)
 
-print(f"{'rho_c (km^-2)':>14} | {'Mass (M_sun)':>12} | {'Radius (km)':>11}")
-print("-" * 44)
+R_tov, M_tov_km = sweep_polytrope_jit(P_c, K, gamma, newtonian=False)
+R_newt, M_newt_km = sweep_polytrope_jit(P_c, K, gamma, newtonian=True)
 
-for rho_c in rho_c_values:
-    M_geom, R_km, _, _, _ = solve_tov(rho_c=rho_c, eos=eos, dr=1e-3)
-    M_solar = M_geom / M_SUN_KM
+M_tov = km_to_msun(M_tov_km)
+M_newt = km_to_msun(M_newt_km)
+rho_c_cgs = geom_to_cgs_density(rho_c)
 
-    masses.append(M_solar)
-    radii.append(R_km)
-    print(f"{rho_c:14.4e} | {M_solar:12.4f} | {R_km:11.4f}")
+idx_max = int(np.argmax(M_tov))
+M_max = M_tov[idx_max]
+R_max = R_tov[idx_max]
+rho_max_cgs = rho_c_cgs[idx_max]
 
-max_idx = np.argmax(masses)
-print("-" * 44)
-print(f"Max Mass (OV Limit): {masses[max_idx]:.4f} M_sun at R = {radii[max_idx]:.4f} km")
+R_lane_emden = np.sqrt(np.pi * K / 2.0)
+rel_err_R = np.max(np.abs(R_newt - R_lane_emden) / R_lane_emden)
+
+print(f"TOV M_max: {M_max:.4f} M_sun at R = {R_max:.3f} km, rho_c = {rho_max_cgs:.3e} g/cm^3")
+print(f"Newtonian n=1 radius: exact = {R_lane_emden:.6f} km, max rel err = {rel_err_R:.3e}")
+
+root = Path(__file__).resolve().parent.parent
+data_dir = root / "data"
+fig_dir = root / "figures"
+data_dir.mkdir(exist_ok=True)
+fig_dir.mkdir(exist_ok=True)
+
+table = np.column_stack([rho_c, rho_c_cgs, P_c, R_tov, M_tov, R_newt, M_newt])
+np.savetxt(
+    data_dir / "polytrope_sweep.csv",
+    table,
+    delimiter=",",
+    header="rho_c_geom,rho_c_cgs,P_c_geom,R_tov_km,M_tov_msun,R_newt_km,M_newt_msun",
+    comments="",
+)
+
+fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(11, 4.5))
+
+ax1.plot(R_tov[:idx_max + 1], M_tov[:idx_max + 1], "b-", lw=2, label="TOV Stable ($dM/d\\rho_c > 0$)")
+ax1.plot(R_tov[idx_max:], M_tov[idx_max:], "r--", lw=2, label="TOV Unstable ($dM/d\\rho_c < 0$)")
+ax1.plot(R_newt, M_newt, "k:", lw=1.8, label="Newtonian ($n=1$)")
+ax1.plot(R_max, M_max, "ko", ms=6, label=f"$M_{{\\max}} = {M_max:.2f}\\,M_\\odot$")
+ax1.set_xlabel("Radius $R$ (km)")
+ax1.set_ylabel("Mass $M$ ($M_\\odot$)")
+ax1.set_title("Polytrope ($K=100$, $\\Gamma=2$): Mass-Radius")
+ax1.set_ylim(0, 1.35 * M_max)
+ax1.grid(True, alpha=0.3)
+ax1.legend(fontsize=8.5)
+
+ax2.semilogx(rho_c_cgs[:idx_max + 1], M_tov[:idx_max + 1], "b-", lw=2, label="TOV Stable")
+ax2.semilogx(rho_c_cgs[idx_max:], M_tov[idx_max:], "r--", lw=2, label="TOV Unstable")
+ax2.semilogx(rho_c_cgs, M_newt, "k:", lw=1.8, label="Newtonian")
+ax2.semilogx(rho_max_cgs, M_max, "ko", ms=6)
+ax2.axvline(rho_max_cgs, color="gray", ls="-.", lw=1, alpha=0.7)
+ax2.set_xlabel("Central Density $\\rho_c$ (g cm$^{-3}$)")
+ax2.set_ylabel("Mass $M$ ($M_\\odot$)")
+ax2.set_title("Stability Curve ($M$ vs. $\\rho_c$)")
+ax2.set_ylim(0, 1.35 * M_max)
+ax2.grid(True, alpha=0.3)
+ax2.legend(fontsize=8.5)
+
+fig.tight_layout()
+fig.savefig(fig_dir / "polytrope_mr_stability.png", dpi=300)
+plt.show()
