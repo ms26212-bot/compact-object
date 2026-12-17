@@ -1,55 +1,107 @@
-# src/tov.py
 import numpy as np
 
 
-def tov_rhs(r, state, eos):
-    m, P = state
-    if P <= 0.0 or r <= 0.0:
+def tov_rhs(r, state, eos, newtonian=False):
+    P, m = state
+    if P <= 0.0:
         return np.array([0.0, 0.0])
 
-    eps = eos.energy_density(P)
-    dm_dr = 4.0 * np.pi * (r ** 2) * eps
-    dP_dr = -((eps + P) * (m + 4.0 * np.pi * (r ** 3) * P)) / (r * (r - 2.0 * m))
-    return np.array([dm_dr, dP_dr])
+    if newtonian:
+        rho = eos.rest_mass_density(P)
+        dm_dr = 4.0 * np.pi * (r ** 2) * rho
+        dP_dr = -(rho * m) / (r ** 2)
+    else:
+        eps = eos.energy_density(P)
+        dm_dr = 4.0 * np.pi * (r ** 2) * eps
+        denom = r * (r - 2.0 * m)
+        if denom <= 0.0:
+            raise ValueError(f"Horizon encountered at r={r:.4e}, m={m:.4e}")
+        dP_dr = -((eps + P) * (m + 4.0 * np.pi * (r ** 3) * P)) / denom
+
+    return np.array([dP_dr, dm_dr])
 
 
-def solve_tov(rho_c, eos, r0=1e-5, dr=1e-3, r_max=50.0):
-    P_c = eos.pressure(rho_c)
-    eps_c = eos.energy_density(P_c)
+def initial_state(r0, P_c, eos, newtonian=False):
+    if newtonian:
+        rho_c = eos.rest_mass_density(P_c)
+        m0 = (4.0 / 3.0) * np.pi * (r0 ** 3) * rho_c
+        P0 = P_c - (2.0 / 3.0) * np.pi * (rho_c ** 2) * (r0 ** 2)
+    else:
+        eps_c = eos.energy_density(P_c)
+        m0 = (4.0 / 3.0) * np.pi * (r0 ** 3) * eps_c
+        P0 = P_c - (2.0 / 3.0) * np.pi * (eps_c + P_c) * (eps_c + 3.0 * P_c) * (r0 ** 2)
 
+    return np.array([P0, m0])
+
+
+def rk4_step(func, r, y, h, *args):
+    k1 = func(r, y, *args)
+    k2 = func(r + 0.5 * h, y + 0.5 * h * k1, *args)
+    k3 = func(r + 0.5 * h, y + 0.5 * h * k2, *args)
+    k4 = func(r + h, y + h * k3, *args)
+    return y + (h / 6.0) * (k1 + 2.0 * k2 + 2.0 * k3 + k4)
+
+
+def integrate_star(
+    P_c,
+    eos,
+    newtonian=False,
+    r0=1e-4,
+    h_init=1e-3,
+    rtol=1e-8,
+    atol=1e-12,
+    P_surface_ratio=1e-10,
+    max_steps=200_000,
+):
+    P_floor = P_c * P_surface_ratio
     r = r0
-    m = (4.0 / 3.0) * np.pi * (r0 ** 3) * eps_c
-    P = P_c
-    state = np.array([m, P])
+    y = initial_state(r0, P_c, eos, newtonian=newtonian)
+    h = h_init
 
-    P_surface = 1e-12 * P_c
-    r_list = [r]
-    m_list = [m]
-    P_list = [P]
+    radii = [r]
+    pressures = [y[0]]
+    masses = [y[1]]
 
-    while P > P_surface and r < r_max:
-        k1 = tov_rhs(r, state, eos)
-        k2 = tov_rhs(r + 0.5 * dr, state + 0.5 * dr * k1, eos)
-        k3 = tov_rhs(r + 0.5 * dr, state + 0.5 * dr * k2, eos)
-        k4 = tov_rhs(r + dr, state + dr * k3, eos)
+    for _ in range(max_steps):
+        if y[0] <= P_floor:
+            break
 
-        next_state = state + (dr / 6.0) * (k1 + 2.0 * k2 + 2.0 * k3 + k4)
-        m_next, P_next = next_state
+        try:
+            y_full = rk4_step(tov_rhs, r, y, h, eos, newtonian)
+            y_half = rk4_step(tov_rhs, r, y, 0.5 * h, eos, newtonian)
+            y_double = rk4_step(tov_rhs, r + 0.5 * h, y_half, 0.5 * h, eos, newtonian)
+        except ValueError:
+            h *= 0.5
+            continue
 
-        if P_next <= P_surface:
-            frac = (P - P_surface) / (P - P_next)
-            R = r + frac * dr
-            M = m + frac * (m_next - m)
-            r_list.append(R)
-            m_list.append(M)
-            P_list.append(0.0)
-            return M, R, np.array(r_list), np.array(m_list), np.array(P_list)
+        diff = (y_double - y_full) / 15.0
+        y_next = y_double + diff
 
-        r += dr
-        state = next_state
-        m, P = m_next, P_next
-        r_list.append(r)
-        m_list.append(m)
-        P_list.append(P)
+        if y_full[0] <= 0.0 or y_double[0] <= 0.0 or y_next[0] <= 0.0:
+            h *= 0.5
+            if h < 1e-12:
+                break
+            continue
 
-    raise RuntimeError("Solver reached r_max before finding the stellar surface.")
+        scale = atol + rtol * np.maximum(np.abs(y), np.abs(y_double))
+        err_norm = np.max(np.abs(diff) / scale)
+
+        if err_norm <= 1.0:
+            y = y_next
+            r += h
+            radii.append(r)
+            pressures.append(y[0])
+            masses.append(y[1])
+
+            factor = 5.0 if err_norm == 0.0 else min(5.0, 0.9 * (err_norm ** -0.2))
+            h *= factor
+        else:
+            h *= max(0.1, 0.9 * (err_norm ** -0.25))
+
+    return {
+        "R": radii[-1],
+        "M": masses[-1],
+        "r": np.array(radii),
+        "P": np.array(pressures),
+        "m": np.array(masses),
+    }

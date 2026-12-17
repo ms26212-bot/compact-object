@@ -1,27 +1,70 @@
-# tests/test_tov.py
 import numpy as np
+from scipy.integrate import solve_ivp
+
 from src.eos import PolytropeEOS
-from src.tov import solve_tov
+from src.tov import initial_state, integrate_star, tov_rhs
 
-K = 100.0
-gamma = 2.0
-eos = PolytropeEOS(K=K, gamma=gamma)
 
-rho_c_low = 1e-6  # Low density -> Newtonian regime
-M_num, R_num, r_arr, m_arr, P_arr = solve_tov(rho_c=rho_c_low, eos=eos, dr=1e-3)
+def scipy_star(P_c, eos, newtonian=False):
+    r0 = 1e-4
+    P_floor = P_c * 1e-10
+    y0 = initial_state(r0, P_c, eos, newtonian=newtonian)
 
-R_exact = np.sqrt(np.pi * K / 2.0)
-rel_error = abs(R_num - R_exact) / R_exact
+    def hit_surface(r, y):
+        return y[0] - P_floor
 
-print(f"Numerical Radius : {R_num:.6f}")
-print(f"Analytical Radius: {R_exact:.6f}")
-print(f"Relative Error   : {rel_error:.2e}")
+    hit_surface.terminal = True
+    hit_surface.direction = -1
 
-assert rel_error < 1e-3, "TOV solver failed to match the Newtonian Lane-Emden radius!"
+    sol = solve_ivp(
+        lambda r, y: tov_rhs(r, y, eos, newtonian=newtonian),
+        (r0, 1e4),
+        y0,
+        method="DOP853",
+        events=hit_surface,
+        rtol=1e-10,
+        atol=1e-13,
+    )
+    return sol.t[-1], sol.y[1, -1]
 
-rho_c_high = 1.28e-3  
-M_rel, R_rel, _, _, _ = solve_tov(rho_c=rho_c_high, eos=eos, dr=1e-3)
-print(f"\nRelativistic Star -> M = {M_rel:.4f}, R = {R_rel:.4f}")
-assert M_rel > 0 and R_rel > 0
 
-print("\nAll TOV tests passed!")
+def test_matches_scipy():
+    eos = PolytropeEOS(K=100.0, gamma=2.0)
+    P_c = 1.28e-3
+
+    for newtonian in (False, True):
+        res = integrate_star(P_c, eos, newtonian=newtonian, rtol=1e-9, atol=1e-12)
+        R_ref, M_ref = scipy_star(P_c, eos, newtonian=newtonian)
+
+        assert np.isclose(res["R"], R_ref, rtol=1e-4)
+        assert np.isclose(res["M"], M_ref, rtol=1e-6)
+        assert np.all(res["P"] > 0.0)
+        assert res["P"][-1] <= P_c * 1e-10
+        assert np.all(np.diff(res["r"]) > 0.0)
+
+
+def test_newtonian_gamma2_exact():
+    K = 100.0
+    eos = PolytropeEOS(K=K, gamma=2.0)
+    P_c = 1e-3
+    rho_c = eos.rest_mass_density(P_c)
+
+    res = integrate_star(P_c, eos, newtonian=True, rtol=1e-9, atol=1e-12)
+
+    R_exact = np.sqrt(np.pi * K / 2.0)
+    M_exact = (4.0 / np.pi) * (R_exact ** 3) * rho_c
+
+    assert np.isclose(res["R"], R_exact, rtol=1e-4)
+    assert np.isclose(res["M"], M_exact, rtol=1e-4)
+
+
+def test_newtonian_limit_and_gr_suppression():
+    eos = PolytropeEOS(K=100.0, gamma=2.0)
+
+    low_gr = integrate_star(1e-7, eos, newtonian=False)
+    low_nt = integrate_star(1e-7, eos, newtonian=True)
+    assert np.isclose(low_gr["M"], low_nt["M"], rtol=5e-2)
+
+    high_gr = integrate_star(5e-3, eos, newtonian=False)
+    high_nt = integrate_star(5e-3, eos, newtonian=True)
+    assert high_gr["M"] < high_nt["M"]
