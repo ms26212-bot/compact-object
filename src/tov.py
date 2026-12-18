@@ -1,5 +1,6 @@
 import numpy as np
 from numba import njit
+from src.eos import eval_eps_from_p
 
 
 def tov_rhs(r, state, eos, newtonian=False):
@@ -204,3 +205,59 @@ def sweep_polytrope_jit(P_c_array, K, gamma, newtonian=False):
     for i in range(n):
         R_arr[i], M_arr[i] = integrate_star_poly_jit(P_c_array[i], K, gamma, newtonian)
     return R_arr, M_arr
+
+@njit
+def _rhs_tab(r, m, p, knots, coeffs):
+    if p <= 0.0 or r <= 2.0 * m:
+        return 0.0, 0.0
+    eps = eval_eps_from_p(p, knots, coeffs)
+    dm = 4.0 * np.pi * r * r * eps
+    dp = -(eps + p) * (m + 4.0 * np.pi * r * r * r * p) / (r * (r - 2.0 * m))
+    return dm, dp
+
+
+@njit
+def _rk4_tab(r, m, p, h, knots, coeffs):
+    k1m, k1p = _rhs_tab(r, m, p, knots, coeffs)
+    k2m, k2p = _rhs_tab(r + 0.5 * h, m + 0.5 * h * k1m, p + 0.5 * h * k1p, knots, coeffs)
+    k3m, k3p = _rhs_tab(r + 0.5 * h, m + 0.5 * h * k2m, p + 0.5 * h * k2p, knots, coeffs)
+    k4m, k4p = _rhs_tab(r + h, m + h * k3m, p + h * k3p, knots, coeffs)
+    return (
+        m + (h / 6.0) * (k1m + 2.0 * k2m + 2.0 * k3m + k4m),
+        p + (h / 6.0) * (k1p + 2.0 * k2p + 2.0 * k3p + k4p),
+    )
+
+
+@njit
+def integrate_star_tab_jit(p_c, knots, coeffs, p_min, h=1e-3, r_max=100.0):
+    p_surface = 1.05 * p_min
+    if p_c <= p_surface:
+        return 0.0, 0.0
+
+    eps_c = eval_eps_from_p(p_c, knots, coeffs)
+    r = 1e-4
+    m = (4.0 / 3.0) * np.pi * r * r * r * eps_c
+    p = p_c - (2.0 * np.pi / 3.0) * (eps_c + p_c) * (eps_c + 3.0 * p_c) * r * r
+
+    while r < r_max:
+        if r <= 2.0 * m:
+            return np.nan, np.nan
+        m_new, p_new = _rk4_tab(r, m, p, h, knots, coeffs)
+        if p_new <= p_surface:
+            frac = (p - p_surface) / (p - p_new)
+            return r + frac * h, m + frac * (m_new - m)
+        r += h
+        m = m_new
+        p = p_new
+
+    return np.nan, np.nan
+
+
+@njit
+def sweep_tabulated_jit(p_c_values, knots, coeffs, p_min, h=1e-3):
+    n = p_c_values.shape[0]
+    radii = np.empty(n, dtype=np.float64)
+    masses = np.empty(n, dtype=np.float64)
+    for i in range(n):
+        radii[i], masses[i] = integrate_star_tab_jit(p_c_values[i], knots, coeffs, p_min, h)
+    return radii, masses
